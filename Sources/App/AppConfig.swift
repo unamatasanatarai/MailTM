@@ -44,4 +44,6 @@ public enum AppConfig {
         }
         return "1"
     }()
+
+    public static let repositoryURL = URL(string: "https://github.com/unamatasanatarai/MailTM")!
 }

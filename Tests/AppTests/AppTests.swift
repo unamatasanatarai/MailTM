@@ -19,6 +19,11 @@ public enum AppTests {
             assert(!AppConfig.buildNumber.isEmpty, "Build number should not be empty")
         }
 
+        testRunner("AppConfig provides valid repository URL") {
+            assert(AppConfig.repositoryURL.scheme == "https", "Repository URL should use https")
+            assert(AppConfig.repositoryURL.absoluteString.contains("github.com/"), "Repository URL should point to GitHub")
+        }
+
         testRunner("StatusBarController initializes menu correctly") {
             let controller = StatusBarController()
             assert(controller.currentMenu.items.count >= 3, "Menu should have items")
