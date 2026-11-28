@@ -44,26 +44,40 @@ public struct MailMessageSummary: Codable, Equatable, Identifiable {
     public let createdAt: String
     public let size: Int?
 
+    private static let dateLock = NSLock()
+    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoFormatterBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let todayDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let otherDayDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, HH:mm"
+        return f
+    }()
+
     public var formattedDate: String {
-        // Parse ISO8601 string
-        let isoFormatter = ISO8601DateFormatter()
-        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var date = isoFormatter.date(from: createdAt)
-        if date == nil {
-            isoFormatter.formatOptions = [.withInternetDateTime]
-            date = isoFormatter.date(from: createdAt)
-        }
+        Self.dateLock.lock()
+        defer { Self.dateLock.unlock() }
+        let date = Self.isoFormatterWithFractional.date(from: createdAt)
+            ?? Self.isoFormatterBasic.date(from: createdAt)
         guard let validDate = date else {
             return createdAt
         }
-        let displayFormatter = DateFormatter()
-        let calendar = Calendar.current
-        if calendar.isDateInToday(validDate) {
-            displayFormatter.dateFormat = "HH:mm"
-        } else {
-            displayFormatter.dateFormat = "MMM d, HH:mm"
-        }
-        return displayFormatter.string(from: validDate)
+        let formatter = Calendar.current.isDateInToday(validDate)
+            ? Self.todayDateFormatter
+            : Self.otherDayDateFormatter
+        return formatter.string(from: validDate)
     }
 }
 
@@ -97,8 +111,8 @@ public struct MailMessageDetail: Codable {
         var result = html.replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: .regularExpression)
         result = result.replacingOccurrences(of: "</p>", with: "\n\n", options: .caseInsensitive)
         result = result.replacingOccurrences(of: "</tr>", with: "\n", options: .caseInsensitive)
-        result = result.replacingOccurrences(of: "<style[\\s\\S]*?</style>", with: "", options: .regularExpression)
-        result = result.replacingOccurrences(of: "<script[\\s\\S]*?</script>", with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: "<style[\\s\\S]*?</style>", with: "", options: [.regularExpression, .caseInsensitive])
+        result = result.replacingOccurrences(of: "<script[\\s\\S]*?</script>", with: "", options: [.regularExpression, .caseInsensitive])
         result = result.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
         result = result.replacingOccurrences(of: "&nbsp;", with: " ")
         result = result.replacingOccurrences(of: "&amp;", with: "&")
@@ -132,8 +146,9 @@ private struct DomainItem: Codable {
 public final class MailService {
     public static let shared = MailService()
 
-    private let baseURL = URL(string: "https://api.mail.tm")!
+    private let baseURL: URL
     private let session = URLSession(configuration: .ephemeral)
+    private let stateQueue = DispatchQueue(label: "com.mailtm.MailService.state")
 
     private var accounts: [MailAccount] = []
     private var currentAccount: MailAccount?
@@ -161,25 +176,28 @@ public final class MailService {
         return stateDirectory.appendingPathComponent("accounts.json")
     }
 
-    public init(stateDirectory: URL? = nil) {
+    public init(stateDirectory: URL? = nil, baseURL: URL = URL(string: "https://api.mail.tm")!) {
         self.stateDirectoryOverride = stateDirectory
-        loadAccountsFromDisk()
+        self.baseURL = baseURL
+        stateQueue.sync {
+            loadAccountsFromDiskLocked()
+        }
     }
 
     public var allAccounts: [MailAccount] {
-        return accounts
+        return stateQueue.sync { accounts }
     }
 
     public var activeAccount: MailAccount? {
-        return currentAccount
+        return stateQueue.sync { currentAccount }
     }
 
     public var accountAddress: String? {
-        return currentAccount?.address
+        return stateQueue.sync { currentAccount?.address }
     }
 
     public var accountPassword: String? {
-        return currentAccount?.password
+        return stateQueue.sync { currentAccount?.password }
     }
 
     // MARK: - Account Persistence
@@ -199,7 +217,29 @@ public final class MailService {
         )
     }
 
-    private func loadAccountsFromDisk() {
+    private func ensureSecureStateDirectory() {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: stateDirectory.path) {
+            try? fm.createDirectory(
+                at: stateDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stateDirectory.path)
+    }
+
+    private func writeSecureData(_ data: Data, to url: URL) {
+        ensureSecureStateDirectory()
+        do {
+            try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            // Best-effort local persistence
+        }
+    }
+
+    private func loadAccountsFromDiskLocked() {
         var loaded: [MailAccount] = []
         if FileManager.default.fileExists(atPath: accountsListFilePath.path),
            let data = try? Data(contentsOf: accountsListFilePath),
@@ -226,30 +266,19 @@ public final class MailService {
         }
 
         if !loaded.isEmpty {
-            saveAccountsListToDisk()
+            saveAccountsListToDiskLocked()
         }
     }
 
-    private func saveAccountsListToDisk() {
-        try? FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+    private func saveAccountsListToDiskLocked() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(accounts) {
-            try? data.write(to: accountsListFilePath)
+            writeSecureData(data, to: accountsListFilePath)
         }
     }
 
-    private func saveAccountToDisk(_ account: MailAccount) {
-        try? FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
-
-        if let idx = accounts.firstIndex(where: { $0.address == account.address }) {
-            accounts[idx] = account
-        } else {
-            accounts.append(account)
-        }
-        currentAccount = account
-        saveAccountsListToDisk()
-
+    private func saveAccountFileToDiskLocked(_ account: MailAccount) {
         var dict: [String: Any] = [
             "address": account.address,
             "password": account.password
@@ -258,58 +287,98 @@ public final class MailService {
         if let token = account.token { dict["token"] = token }
 
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
-            try? data.write(to: accountFilePath)
+            writeSecureData(data, to: accountFilePath)
+        }
+    }
+
+    private func saveAccountToDiskLocked(_ account: MailAccount) {
+        if let idx = accounts.firstIndex(where: { $0.address == account.address }) {
+            accounts[idx] = account
+        } else {
+            accounts.append(account)
+        }
+        currentAccount = account
+        saveAccountsListToDiskLocked()
+        saveAccountFileToDiskLocked(account)
+    }
+
+    private func updateTokenLocked(_ token: String, forAddress address: String) {
+        guard let idx = accounts.firstIndex(where: { $0.address == address }) else { return }
+        accounts[idx].token = token
+        saveAccountsListToDiskLocked()
+        if currentAccount?.address == address {
+            currentAccount = accounts[idx]
+            saveAccountFileToDiskLocked(accounts[idx])
+        }
+    }
+
+    private func invalidateTokenLocked(forAddress address: String) {
+        if let idx = accounts.firstIndex(where: { $0.address == address }) {
+            accounts[idx].token = nil
+            saveAccountsListToDiskLocked()
+        }
+        if currentAccount?.address == address {
+            currentAccount?.token = nil
+            if let acc = currentAccount {
+                saveAccountFileToDiskLocked(acc)
+            }
         }
     }
 
     public func addOrUpdateAccount(_ account: MailAccount, makeActive: Bool = true) {
-        if makeActive {
-            saveAccountToDisk(account)
-        } else {
-            if let idx = accounts.firstIndex(where: { $0.address == account.address }) {
-                accounts[idx] = account
+        stateQueue.sync {
+            if makeActive {
+                saveAccountToDiskLocked(account)
             } else {
-                accounts.append(account)
+                if let idx = accounts.firstIndex(where: { $0.address == account.address }) {
+                    accounts[idx] = account
+                } else {
+                    accounts.append(account)
+                }
+                saveAccountsListToDiskLocked()
             }
-            saveAccountsListToDisk()
         }
     }
 
     @discardableResult
     public func selectAccount(address: String) -> Bool {
-        guard let account = accounts.first(where: { $0.address == address }) else {
-            return false
+        return stateQueue.sync {
+            guard let account = accounts.first(where: { $0.address == address }) else {
+                return false
+            }
+            saveAccountToDiskLocked(account)
+            return true
         }
-        saveAccountToDisk(account)
-        return true
     }
 
     @discardableResult
     public func removeAccount(address: String) -> Bool {
-        guard let idx = accounts.firstIndex(where: { $0.address == address }) else {
-            return false
-        }
-        accounts.remove(at: idx)
-        if currentAccount?.address == address {
-            currentAccount = accounts.first
-            if let next = currentAccount {
-                saveAccountToDisk(next)
-            } else {
-                try? FileManager.default.removeItem(at: accountFilePath)
-                saveAccountsListToDisk()
+        return stateQueue.sync {
+            guard let idx = accounts.firstIndex(where: { $0.address == address }) else {
+                return false
             }
-        } else {
-            saveAccountsListToDisk()
+            accounts.remove(at: idx)
+            if currentAccount?.address == address {
+                currentAccount = accounts.first
+                if let next = currentAccount {
+                    saveAccountToDiskLocked(next)
+                } else {
+                    try? FileManager.default.removeItem(at: accountFilePath)
+                    saveAccountsListToDiskLocked()
+                }
+            } else {
+                saveAccountsListToDiskLocked()
+            }
+            return true
         }
-        return true
     }
 
     /// Deletes the account on the mail.tm server (DELETE /accounts/{id}), then removes it locally.
     /// An account the server no longer knows (expired) is just removed locally.
     /// Always removes the account locally; the completion's error (if any) says why the server delete failed.
     public func deleteAccount(address: String, completion: @escaping (Error?) -> Void) {
-        guard let account = accounts.first(where: { $0.address == address }) else {
-            completion(nil)
+        guard let account = stateQueue.sync(execute: { accounts.first(where: { $0.address == address }) }) else {
+            DispatchQueue.main.async { completion(nil) }
             return
         }
         let finish: (Result<Void, Error>) -> Void = { [weak self] result in
@@ -354,19 +423,18 @@ public final class MailService {
 
     // MARK: - Auth & Account Setup
     public func ensureAccountAndToken(completion: @escaping (Result<String, Error>) -> Void) {
-        if let token = currentAccount?.token, !token.isEmpty {
-            completion(.success(token))
+        let account = stateQueue.sync { currentAccount }
+        if let token = account?.token, !token.isEmpty {
+            DispatchQueue.main.async { completion(.success(token)) }
             return
         }
 
-        if let account = currentAccount {
+        if let account = account {
             fetchToken(address: account.address, password: account.password) { [weak self] result in
                 switch result {
                 case .success(let token):
-                    self?.currentAccount?.token = token
-                    if var acc = self?.currentAccount {
-                        acc.token = token
-                        self?.saveAccountToDisk(acc)
+                    self?.stateQueue.sync {
+                        self?.updateTokenLocked(token, forAddress: account.address)
                     }
                     DispatchQueue.main.async { completion(.success(token)) }
                 case .failure(let error as NSError):
@@ -391,10 +459,12 @@ public final class MailService {
             guard let self = self else { return }
             switch domainResult {
             case .failure(let err):
-                completion(.failure(err))
+                DispatchQueue.main.async { completion(.failure(err)) }
             case .success(let domains):
                 guard let domain = domains.first else {
-                    completion(.failure(NSError(domain: "MailService", code: 404, userInfo: [NSLocalizedDescriptionKey: "No Mail.tm domain available"])))
+                    DispatchQueue.main.async {
+                        completion(.failure(NSError(domain: "MailService", code: 404, userInfo: [NSLocalizedDescriptionKey: "No Mail.tm domain available"])))
+                    }
                     return
                 }
 
@@ -441,15 +511,16 @@ public final class MailService {
             }
 
             // Persist immediately so the account is never lost, even if login fails below.
-            var newAccount = MailAccount(id: id, address: address, password: password)
-            self.currentAccount = newAccount
-            self.saveAccountToDisk(newAccount)
+            let newAccount = MailAccount(id: id, address: address, password: password)
+            self.stateQueue.sync {
+                self.saveAccountToDiskLocked(newAccount)
+            }
             self.fetchTokenWithRetry(address: address, password: password, attemptsLeft: 3) { tokenResult in
                 switch tokenResult {
                 case .success(let token):
-                    newAccount.token = token
-                    self.currentAccount = newAccount
-                    self.saveAccountToDisk(newAccount)
+                    self.stateQueue.sync {
+                        self.updateTokenLocked(token, forAddress: address)
+                    }
                     DispatchQueue.main.async { completion(.success(token)) }
                 case .failure(let err):
                     let msg = "Address created, but logging in failed: \(err.localizedDescription)"
@@ -517,45 +588,61 @@ public final class MailService {
         }.resume()
     }
 
-    // MARK: - Fetch Messages
-    public func fetchMessages(completion: @escaping (Result<[MailMessageSummary], Error>) -> Void) {
+    // MARK: - Authenticated Requests
+    private func performAuthenticatedGET(
+        path: String,
+        accept: String? = nil,
+        completion: @escaping (Result<Data, Error>) -> Void
+    ) {
+        let targetAddress = stateQueue.sync { currentAccount?.address }
         ensureAccountAndToken { [weak self] tokenResult in
             guard let self = self else { return }
             switch tokenResult {
             case .failure(let err):
                 DispatchQueue.main.async { completion(.failure(err)) }
             case .success(let token):
-                var request = URLRequest(url: self.baseURL.appendingPathComponent("messages"))
+                var request = URLRequest(url: self.baseURL.appendingPathComponent(path))
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                request.setValue("application/ld+json", forHTTPHeaderField: "Accept")
+                if let accept = accept {
+                    request.setValue(accept, forHTTPHeaderField: "Accept")
+                }
 
                 self.session.dataTask(with: request) { data, response, error in
-                    if let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 401 {
-                        // Invalidate token and retry once
-                        self.currentAccount?.token = nil
+                    if let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 401,
+                       let targetAddress = targetAddress {
+                        self.stateQueue.sync {
+                            self.invalidateTokenLocked(forAddress: targetAddress)
+                        }
                         self.ensureAccountAndToken { retryResult in
                             switch retryResult {
                             case .failure(let err):
                                 DispatchQueue.main.async { completion(.failure(err)) }
                             case .success(let newToken):
-                                var retryReq = URLRequest(url: self.baseURL.appendingPathComponent("messages"))
+                                var retryReq = URLRequest(url: self.baseURL.appendingPathComponent(path))
                                 retryReq.setValue("Bearer \(newToken)", forHTTPHeaderField: "Authorization")
-                                retryReq.setValue("application/ld+json", forHTTPHeaderField: "Accept")
+                                if let accept = accept {
+                                    retryReq.setValue(accept, forHTTPHeaderField: "Accept")
+                                }
                                 self.session.dataTask(with: retryReq) { d, r, e in
-                                    self.handleMessagesData(d, r, e, completion: completion)
+                                    self.handleHTTPData(d, r, e, completion: completion)
                                 }.resume()
                             }
                         }
                         return
                     }
 
-                    self.handleMessagesData(data, response, error, completion: completion)
+                    self.handleHTTPData(data, response, error, completion: completion)
                 }.resume()
             }
         }
     }
 
-    private func handleMessagesData(_ data: Data?, _ response: URLResponse?, _ error: Error?, completion: @escaping (Result<[MailMessageSummary], Error>) -> Void) {
+    private func handleHTTPData(
+        _ data: Data?,
+        _ response: URLResponse?,
+        _ error: Error?,
+        completion: @escaping (Result<Data, Error>) -> Void
+    ) {
         if let error = error {
             DispatchQueue.main.async { completion(.failure(error)) }
             return
@@ -563,56 +650,58 @@ public final class MailService {
         let code = (response as? HTTPURLResponse)?.statusCode ?? 200
         guard (200...299).contains(code) else {
             let msg = code == 429 ? "Rate limited by mail.tm — try again in a moment" : "Server error (HTTP \(code))"
-            DispatchQueue.main.async { completion(.failure(NSError(domain: "MailService", code: code, userInfo: [NSLocalizedDescriptionKey: msg]))) }
-            return
-        }
-        guard let data = data else {
-            DispatchQueue.main.async { completion(.success([])) }
-            return
-        }
-        do {
-            let decoder = JSONDecoder()
-            let members: [MailMessageSummary]
-            if let collection = try? decoder.decode(HydraCollection<MailMessageSummary>.self, from: data) {
-                members = collection.member
-            } else {
-                members = try decoder.decode([MailMessageSummary].self, from: data)
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "MailService", code: code, userInfo: [NSLocalizedDescriptionKey: msg])))
             }
-            DispatchQueue.main.async { completion(.success(members)) }
-        } catch {
-            DispatchQueue.main.async { completion(.failure(error)) }
+            return
+        }
+        DispatchQueue.main.async { completion(.success(data ?? Data())) }
+    }
+
+    // MARK: - Fetch Messages
+    public func fetchMessages(completion: @escaping (Result<[MailMessageSummary], Error>) -> Void) {
+        performAuthenticatedGET(path: "messages", accept: "application/ld+json") { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let data):
+                if data.isEmpty {
+                    completion(.success([]))
+                    return
+                }
+                do {
+                    let decoder = JSONDecoder()
+                    let members: [MailMessageSummary]
+                    if let collection = try? decoder.decode(HydraCollection<MailMessageSummary>.self, from: data) {
+                        members = collection.member
+                    } else {
+                        members = try decoder.decode([MailMessageSummary].self, from: data)
+                    }
+                    completion(.success(members))
+                } catch {
+                    completion(.failure(error))
+                }
+            }
         }
     }
 
     // MARK: - Fetch Single Message Detail
     public func fetchMessageDetail(id: String, completion: @escaping (Result<MailMessageDetail, Error>) -> Void) {
-        ensureAccountAndToken { [weak self] tokenResult in
-            guard let self = self else { return }
-            switch tokenResult {
-            case .failure(let err):
-                DispatchQueue.main.async { completion(.failure(err)) }
-            case .success(let token):
-                var request = URLRequest(url: self.baseURL.appendingPathComponent("messages/\(id)"))
-                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-
-                self.session.dataTask(with: request) { data, response, error in
-                    if let error = error {
-                        DispatchQueue.main.async { completion(.failure(error)) }
-                        return
-                    }
-                    guard let data = data else {
-                        DispatchQueue.main.async {
-                            completion(.failure(NSError(domain: "MailService", code: 404, userInfo: [NSLocalizedDescriptionKey: "Empty message body"])))
-                        }
-                        return
-                    }
-                    do {
-                        let detail = try JSONDecoder().decode(MailMessageDetail.self, from: data)
-                        DispatchQueue.main.async { completion(.success(detail)) }
-                    } catch {
-                        DispatchQueue.main.async { completion(.failure(error)) }
-                    }
-                }.resume()
+        performAuthenticatedGET(path: "messages/\(id)") { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let data):
+                guard !data.isEmpty else {
+                    completion(.failure(NSError(domain: "MailService", code: 404, userInfo: [NSLocalizedDescriptionKey: "Empty message body"])))
+                    return
+                }
+                do {
+                    let detail = try JSONDecoder().decode(MailMessageDetail.self, from: data)
+                    completion(.success(detail))
+                } catch {
+                    completion(.failure(error))
+                }
             }
         }
     }

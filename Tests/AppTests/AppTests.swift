@@ -27,11 +27,12 @@ public enum AppTests {
         }
 
         testRunner("MailMessageDetail strips HTML tags to plain text correctly") {
-            let rawHtml = "<html><body><h1>Hello World</h1><p>This is a <b>test</b> email.<br/>Next line.</p></body></html>"
+            let rawHtml = "<html><STYLE>body { color: red; }</STYLE><SCRIPT>alert(1)</SCRIPT><body><h1>Hello World</h1><p>This is a <b>test</b> email.<br/>Next line.</p></body></html>"
             let plainText = MailMessageDetail.stripHTML(rawHtml)
             assert(plainText.contains("Hello World"), "Should contain header text")
             assert(plainText.contains("This is a test email."), "Should contain body text")
             assert(!plainText.contains("<p>") && !plainText.contains("<b>"), "Should have stripped tags")
+            assert(!plainText.contains("color: red") && !plainText.contains("alert(1)"), "Should have stripped uppercase style/script blocks")
         }
 
         testRunner("MailMessageSummary formats relative dates properly") {
@@ -76,6 +77,65 @@ public enum AppTests {
             assert(reloaded.removeAccount(address: "first@example.com"), "Should remove first account")
             assert(reloaded.allAccounts.count == 1, "Should have 1 account remaining")
             assert(reloaded.accountAddress == "second@example.com", "Should fall back to remaining account")
+        }
+
+        testRunner("MailService restricts state directory and credential file permissions") {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mailtm_perm_\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let service = MailService(stateDirectory: tempDir)
+            service.addOrUpdateAccount(MailAccount(id: "id1", address: "perm@example.com", password: "secret", token: "tok"), makeActive: true)
+
+            let dirAttrs = try FileManager.default.attributesOfItem(atPath: tempDir.path)
+            let dirPerm = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue
+            assert(dirPerm == 0o700, "State directory should have 0700 permissions, got \(String(describing: dirPerm))")
+
+            for fileName in ["accounts.json", "account"] {
+                let fileAttrs = try FileManager.default.attributesOfItem(atPath: tempDir.appendingPathComponent(fileName).path)
+                let filePerm = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue
+                assert(filePerm == 0o600, "\(fileName) should have 0600 permissions, got \(String(describing: filePerm))")
+            }
+        }
+
+        testRunner("MailService handles concurrent account reads and writes safely") {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mailtm_conc_\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let service = MailService(stateDirectory: tempDir)
+            for i in 0..<5 {
+                service.addOrUpdateAccount(MailAccount(id: "\(i)", address: "u\(i)@example.com", password: "p\(i)"), makeActive: i == 0)
+            }
+
+            DispatchQueue.concurrentPerform(iterations: 40) { idx in
+                let addr = "u\(idx % 5)@example.com"
+                _ = service.selectAccount(address: addr)
+                _ = service.allAccounts
+                _ = service.activeAccount
+                service.addOrUpdateAccount(MailAccount(id: "\(idx % 5)", address: addr, password: "p\(idx)"), makeActive: false)
+            }
+            assert(service.allAccounts.count == 5, "All 5 accounts should remain intact after concurrent updates")
+        }
+
+        testRunner("MailService.createNewAccount delivers failure completion on main thread") {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mailtm_net_\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let service = MailService(stateDirectory: tempDir, baseURL: URL(string: "http://127.0.0.1:1")!)
+            var completed = false
+            var onMainThread = false
+            service.createNewAccount { _ in
+                onMainThread = Thread.isMainThread
+                completed = true
+            }
+            let deadline = Date(timeIntervalSinceNow: 5.0)
+            while !completed && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
+            assert(completed, "createNewAccount should complete on unreachable local port")
+            assert(onMainThread, "createNewAccount failure completion must run on main thread")
         }
     }
 }

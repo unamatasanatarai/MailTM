@@ -146,6 +146,7 @@ public final class MailWindowController: NSWindowController, NSTableViewDataSour
     private var passwordButton: NSButton!
     private var toastView: NSVisualEffectView?
     private var toastWorkItem: DispatchWorkItem?
+    private var checkmarkResetItems: [ObjectIdentifier: (originalImage: NSImage?, workItem: DispatchWorkItem)] = [:]
     private var pollIntervalPopUp: NSPopUpButton!
     private var accountPopUp: NSPopUpButton!
     private var statusLabel: NSTextField!
@@ -795,13 +796,27 @@ public final class MailWindowController: NSWindowController, NSTableViewDataSour
 
     /// Swaps a button's icon for a checkmark for a moment.
     private func flashCheckmark(on button: NSButton) {
-        let original = button.image
+        let key = ObjectIdentifier(button)
+        let original: NSImage?
+        if let existing = checkmarkResetItems[key] {
+            existing.workItem.cancel()
+            original = existing.originalImage
+        } else {
+            original = button.image
+        }
+
         button.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
         button.contentTintColor = .systemGreen
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak button] in
-            button?.image = original
-            button?.contentTintColor = nil
+
+        let work = DispatchWorkItem { [weak self, weak button] in
+            if let button = button {
+                button.image = original
+                button.contentTintColor = nil
+            }
+            self?.checkmarkResetItems.removeValue(forKey: key)
         }
+        checkmarkResetItems[key] = (originalImage: original, workItem: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 
     private func updateStatus(_ text: String) {
