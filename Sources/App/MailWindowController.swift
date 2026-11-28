@@ -182,7 +182,7 @@ public final class MailWindowController: NSWindowController, NSTableViewDataSour
         setupPolling()
 
         _ = NotificationHelper.shared
-        checkMail(showIndicator: true)
+        checkMail(showIndicator: true, createIfMissing: true)
     }
 
     private func setupUI() {
@@ -661,8 +661,13 @@ public final class MailWindowController: NSWindowController, NSTableViewDataSour
         }
     }
 
-    public func checkMail(showIndicator: Bool = true) {
+    /// `createIfMissing` is for window-open only; after a deliberate delete the app stays at zero addresses.
+    public func checkMail(showIndicator: Bool = true, createIfMissing: Bool = false) {
         guard MailService.shared.activeAccount != nil else {
+            if createIfMissing {
+                newAccountClicked()
+                return
+            }
             messages.removeAll()
             knownMessageIds.removeAll()
             tableView.reloadData()

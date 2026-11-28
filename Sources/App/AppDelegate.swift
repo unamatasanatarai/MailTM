@@ -39,7 +39,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if mailWindowController == nil {
             mailWindowController = MailWindowController()
         } else {
-            mailWindowController?.checkMail(showIndicator: true)
+            mailWindowController?.checkMail(showIndicator: true, createIfMissing: true)
         }
         guard let winController = mailWindowController, let win = winController.window else { return }
         win.makeKeyAndOrderFront(nil)
